@@ -1,5 +1,5 @@
 #define MyAppName "RustWall"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.3.1"
 #define MyAppPublisher "Sanmeet Sharma"
 #define MyAppURL "https://github.com/sanmeetsharma/rustwall"
 #define MyAppExeName "rustwall.exe"
@@ -67,19 +67,27 @@ procedure CloseRunningRustWall();
 var
   Hwnd: HWND;
   Attempts: Integer;
+  ResultCode: Integer;
 begin
   if CheckForMutexes('Local\RustWallSingleInstanceMutex') then
   begin
-    Hwnd := FindWindowByClassName('RustWallDesktopWindowClass');
+    Hwnd := FindWindowByClassName('RustWallControllerClass');
+    if Hwnd = 0 then
+      Hwnd := FindWindowByClassName('RustWallDesktopWindowClass');
     if Hwnd <> 0 then
     begin
       PostMessage(Hwnd, WM_CLOSE, 0, 0);
       Attempts := 0;
-      while CheckForMutexes('Local\RustWallSingleInstanceMutex') and (Attempts < 30) do
+      while CheckForMutexes('Local\RustWallSingleInstanceMutex') and (Attempts < 20) do
       begin
         Sleep(100);
         Attempts := Attempts + 1;
       end;
+    end;
+    if CheckForMutexes('Local\RustWallSingleInstanceMutex') then
+    begin
+      Exec('taskkill.exe', '/F /IM rustwall.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Sleep(300);
     end;
   end;
 end;

@@ -43,7 +43,7 @@ Measured on Windows 11 (`NVIDIA GeForce RTX 4070 Laptop GPU`, `rustwall.exe --wi
 ## Installation
 
 ### Option 1: Windows Installer (Recommended)
-Download and run **`RustWall-Setup-0.3.0.exe`** from the [GitHub Releases](https://github.com/sanmeetsharma/rustwall/releases) page (or build locally into `dist/` via `installer/rustwall.iss`):
+Download and run **`RustWall-Setup-0.3.1.exe`** from the [GitHub Releases](https://github.com/sanmeetsharma/rustwall/releases) page (or build locally into `dist/` via `installer/rustwall.iss`):
 - Installs per-user into `%LOCALAPPDATA%\Programs\RustWall` (no admin prompt required).
 - Creates a Start Menu shortcut (and optional Desktop shortcut).
 - Optional **Start automatically with Windows** checkbox.

@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
 };
@@ -21,10 +21,10 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyMenu, GetCursorPos,
-    SetForegroundWindow, TrackPopupMenuEx, HICON, HMENU, ICONINFO, MF_CHECKED, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP,
+    AppendMenuW, CreateIconFromResourceEx, CreateIconIndirect, CreatePopupMenu, DestroyMenu,
+    GetCursorPos, PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, HMENU, ICONINFO,
+    LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -59,6 +59,51 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+const EMBEDDED_ICO: &[u8] = include_bytes!("../assets/rustwall.ico");
+
+pub fn create_app_icon() -> HICON {
+    if let Some(ico) = load_icon_from_ico_bytes(EMBEDDED_ICO, 32) {
+        return ico;
+    }
+    create_procedural_icon()
+}
+
+fn load_icon_from_ico_bytes(ico: &[u8], desired_px: u8) -> Option<HICON> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if ico.len() < 6 + count * 16 {
+        return None;
+    }
+    let mut best: Option<(u32, usize, usize)> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        let w = if ico[base] == 0 { 256u32 } else { ico[base] as u32 };
+        let size = u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]]) as usize;
+        let off = u32::from_le_bytes([ico[base + 12], ico[base + 13], ico[base + 14], ico[base + 15]]) as usize;
+        if off.checked_add(size).map(|end| end <= ico.len()).unwrap_or(false) {
+            let diff = w.abs_diff(desired_px as u32);
+            if best.map(|(bd, _, _)| diff < bd).unwrap_or(true) {
+                best = Some((diff, off, size));
+            }
+        }
+    }
+    let (_, off, size) = best?;
+    unsafe {
+        CreateIconFromResourceEx(
+            &ico[off..off + size],
+            true,
+            0x0003_0000,
+            desired_px as i32,
+            desired_px as i32,
+            LR_DEFAULTCOLOR,
+        )
+        .ok()
+        .filter(|h| !h.0.is_null())
+    }
 }
 
 pub fn create_procedural_icon() -> HICON {
@@ -149,6 +194,12 @@ impl TrayIcon {
     pub fn add(&mut self, tip: &str) {
         unsafe {
             let nid = self.make_nid(tip);
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                self.added = true;
+                return;
+            }
+            // Clear any stale icon entry with the same HWND/UID and retry once
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
                 self.added = true;
             }
@@ -408,6 +459,18 @@ pub fn show_context_menu(
             hwnd,
             None,
         );
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_create_app_icon() {
+        let icon = create_app_icon();
+        assert!(!icon.0.is_null());
     }
 }

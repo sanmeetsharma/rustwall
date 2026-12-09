@@ -17,9 +17,9 @@ mod video_player;
 
 use config::{AppConfig, FitMode};
 use desktop::{
-    attach_to_desktop, create_wallpaper_window, default_def_proc, default_wallpaper_wnd_checks,
-    enable_dpi_awareness, primary_monitor_rect, register_taskbar_created_msg,
-    GUID_CONSOLE_DISPLAY_STATE,
+    attach_to_desktop, create_controller_window, create_wallpaper_window, default_def_proc,
+    default_wallpaper_wnd_checks, enable_dpi_awareness, primary_monitor_rect,
+    register_taskbar_created_msg, GUID_CONSOLE_DISPLAY_STATE,
 };
 use download_ui::{active_dialog_hwnd, show_download_dialog, WM_APP_APPLY_DOWNLOAD};
 use downloader::{
@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tray::{
-    create_procedural_icon, is_startup_enabled, pick_wallpaper_folder, set_startup_enabled,
+    create_app_icon, is_startup_enabled, pick_wallpaper_folder, set_startup_enabled,
     show_context_menu, TrayIcon, CMD_BROWSE_STEAM, CMD_CHECK_UPDATE, CMD_DOWNLOAD_UI, CMD_EXIT,
     CMD_FIT_CONTAIN, CMD_FIT_COVER, CMD_FIT_STRETCH, CMD_FPS_30, CMD_FPS_60, CMD_FPS_VSYNC,
     CMD_OPEN_DOWNLOADS, CMD_OPEN_FOLDER, CMD_RELOAD, CMD_SHOW_STATS, CMD_TOGGLE_LOW_MEM,
@@ -58,11 +58,12 @@ use windows::Win32::System::Threading::{
     TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, FindWindowW, IsDialogMessageW, MessageBoxW, MsgWaitForMultipleObjects,
-    PeekMessageW, PostQuitMessage, SendMessageW, TranslateMessage, HICON, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MSG, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, WM_APP,
-    WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_POWERBROADCAST,
-    WM_QUIT, WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    DestroyWindow, DispatchMessageW, FindWindowW, IsDialogMessageW, MessageBoxW,
+    MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, SendMessageW, TranslateMessage,
+    HICON, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, PBT_POWERSETTINGCHANGE, PM_REMOVE,
+    QS_ALLINPUT, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP,
+    WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 const WM_APP_UPDATE_CHECK: u32 = WM_APP + 20;
@@ -193,7 +194,8 @@ fn parse_cli() -> CliOpts {
 }
 
 struct AppState {
-    hwnd: HWND,
+    ctrl_hwnd: HWND,
+    render_hwnd: HWND,
     windowed: bool,
     cfg: AppConfig,
     wallpapers: Vec<WallpaperEntry>,
@@ -411,7 +413,7 @@ impl AppState {
     }
 }
 
-unsafe extern "system" fn wnd_proc(
+unsafe extern "system" fn render_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -421,11 +423,43 @@ unsafe extern "system" fn wnd_proc(
     if let Some(res) = default_wallpaper_wnd_checks(hwnd, msg, wparam, lparam, windowed) {
         return res;
     }
+    match msg {
+        WM_CLOSE if windowed => {
+            APP_STATE.with(|cell| {
+                if let Ok(mut g) = cell.try_borrow_mut() {
+                    if let Some(ref mut st) = *g {
+                        st.need_quit = true;
+                    }
+                }
+            });
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_DESTROY if windowed => {
+            APP_STATE.with(|cell| {
+                if let Ok(mut g) = cell.try_borrow_mut() {
+                    if let Some(ref mut st) = *g {
+                        st.need_quit = true;
+                    }
+                }
+            });
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => default_def_proc(hwnd, msg, wparam, lparam),
+    }
+}
 
+unsafe extern "system" fn ctrl_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
         WM_TRAY_CALLBACK => {
             let ev = (lparam.0 & 0xFFFF) as u32;
-            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
+            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP || ev == WM_CONTEXTMENU {
                 let snap = APP_STATE.with(|cell| {
                     let Ok(guard) = cell.try_borrow() else {
                         return None;
@@ -703,7 +737,7 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(ref mut st) = *g {
                         if !st.windowed {
                             let mon = primary_monitor_rect();
-                            let _ = attach_to_desktop(hwnd, mon);
+                            let _ = attach_to_desktop(st.render_hwnd, mon);
                             let w = (mon.right - mon.left).max(1) as u32;
                             let h = (mon.bottom - mon.top).max(1) as u32;
                             let _ = st.gfx.resize(w, h);
@@ -767,7 +801,7 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(ref mut st) = *g {
                         if !st.windowed {
                             let mon = primary_monitor_rect();
-                            let _ = attach_to_desktop(hwnd, mon);
+                            let _ = attach_to_desktop(st.render_hwnd, mon);
                             let active_title = st
                                 .active_idx
                                 .and_then(|i| st.wallpapers.get(i))
@@ -804,30 +838,40 @@ fn wait_precise_or_msg(timer: Option<HANDLE>, dur: Duration) {
     }
 }
 
+fn find_running_controller() -> Option<HWND> {
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("RustWallControllerClass"), PCWSTR::null()) {
+            if !h.0.is_null() {
+                return Some(h);
+            }
+        }
+        if let Ok(h) = FindWindowW(w!("RustWallDesktopWindowClass"), PCWSTR::null()) {
+            if !h.0.is_null() {
+                return Some(h);
+            }
+        }
+    }
+    None
+}
+
 fn send_quit_to_running_instance() {
     unsafe {
-        if let Ok(existing) = FindWindowW(w!("RustWallDesktopWindowClass"), PCWSTR::null()) {
-            if !existing.0.is_null() {
-                let cds = COPYDATASTRUCT {
-                    dwData: IPC_QUIT_MAGIC,
-                    cbData: 0,
-                    lpData: std::ptr::null_mut(),
-                };
-                let _ = SendMessageW(
-                    existing,
-                    WM_COPYDATA,
-                    WPARAM(0),
-                    LPARAM(&cds as *const _ as isize),
-                );
-                // Wait briefly for the instance to drop its mutex and exit
-                for _ in 0..20 {
-                    std::thread::sleep(Duration::from_millis(50));
-                    if FindWindowW(w!("RustWallDesktopWindowClass"), PCWSTR::null())
-                        .map(|h| h.0.is_null())
-                        .unwrap_or(true)
-                    {
-                        break;
-                    }
+        if let Some(existing) = find_running_controller() {
+            let cds = COPYDATASTRUCT {
+                dwData: IPC_QUIT_MAGIC,
+                cbData: 0,
+                lpData: std::ptr::null_mut(),
+            };
+            let _ = SendMessageW(
+                existing,
+                WM_COPYDATA,
+                WPARAM(0),
+                LPARAM(&cds as *const _ as isize),
+            );
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(50));
+                if find_running_controller().is_none() {
+                    break;
                 }
             }
         }
@@ -843,22 +887,20 @@ fn try_forward_to_running_instance(wallpaper_arg: Option<&str>) -> bool {
         let already = windows::Win32::Foundation::GetLastError() == ERROR_ALREADY_EXISTS;
         if already {
             if let Some(wp) = wallpaper_arg {
-                if let Ok(existing) = FindWindowW(w!("RustWallDesktopWindowClass"), PCWSTR::null()) {
-                    if !existing.0.is_null() {
-                        let bytes = wp.as_bytes();
-                        let cds = COPYDATASTRUCT {
-                            dwData: IPC_MAGIC,
-                            cbData: bytes.len() as u32,
-                            lpData: bytes.as_ptr() as *mut _,
-                        };
-                        let _ = SendMessageW(
-                            existing,
-                            WM_COPYDATA,
-                            WPARAM(0),
-                            LPARAM(&cds as *const _ as isize),
-                        );
-                        return true;
-                    }
+                if let Some(existing) = find_running_controller() {
+                    let bytes = wp.as_bytes();
+                    let cds = COPYDATASTRUCT {
+                        dwData: IPC_MAGIC,
+                        cbData: bytes.len() as u32,
+                        lpData: bytes.as_ptr() as *mut _,
+                    };
+                    let _ = SendMessageW(
+                        existing,
+                        WM_COPYDATA,
+                        WPARAM(0),
+                        LPARAM(&cds as *const _ as isize),
+                    );
+                    return true;
                 }
             }
             return true;
@@ -995,20 +1037,27 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    let icon = create_procedural_icon();
+    let icon = create_app_icon();
     APP_ICON_RAW.store(icon.0 as isize, Ordering::Release);
-    let (hwnd, rect, attach_res, _power_notify) =
-        match create_wallpaper_window(opts.windowed, opts.window_size, icon, wnd_proc) {
+    let (ctrl_hwnd, _power_notify) = match create_controller_window(icon, ctrl_wnd_proc) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Failed to create controller window: {:?}", e);
+            return;
+        }
+    };
+    let (render_hwnd, rect, attach_res) =
+        match create_wallpaper_window(opts.windowed, opts.window_size, icon, render_wnd_proc) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("Failed to create window: {:?}", e);
+                eprintln!("Failed to create wallpaper window: {:?}", e);
                 return;
             }
         };
 
     let width = (rect.right - rect.left).max(1) as u32;
     let height = (rect.bottom - rect.top).max(1) as u32;
-    let gfx = match GfxDevice::new(hwnd, width, height) {
+    let gfx = match GfxDevice::new(render_hwnd, width, height) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("Failed to initialize D3D11: {:?}", e);
@@ -1017,14 +1066,15 @@ fn main() {
     };
 
     let tray = if !opts.no_tray && opts.bench_secs.is_none() {
-        Some(TrayIcon::new(hwnd, icon))
+        Some(TrayIcon::new(ctrl_hwnd, icon))
     } else {
         None
     };
 
     let wallpapers = scan_library(&cfg.library_dirs);
     let state = AppState {
-        hwnd,
+        ctrl_hwnd,
+        render_hwnd,
         windowed: opts.windowed,
         cfg: cfg.clone(),
         wallpapers,
@@ -1112,7 +1162,7 @@ fn main() {
                     let fs = if st.windowed {
                         false
                     } else {
-                        power::is_fullscreen_occluding(st.hwnd)
+                        power::is_fullscreen_occluding(st.render_hwnd)
                     };
                     let bat = power::is_on_battery();
                     if fs != st.fullscreen_occluded || bat != st.on_battery {
@@ -1255,7 +1305,15 @@ fn main() {
     }
 
     APP_STATE.with(|cell| {
-        *cell.borrow_mut() = None;
+        if let Some(st) = cell.borrow_mut().take() {
+            let ctrl = st.ctrl_hwnd;
+            let render = st.render_hwnd;
+            drop(st);
+            unsafe {
+                let _ = DestroyWindow(render);
+                let _ = DestroyWindow(ctrl);
+            }
+        }
     });
 
     unsafe {

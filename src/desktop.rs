@@ -18,10 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, RegisterClassExW, RegisterWindowMessageW, SendMessageTimeoutW, SetParent,
     SetWindowLongW, SetWindowPos, ShowWindow, DEVICE_NOTIFY_WINDOW_HANDLE, GWL_STYLE, HICON,
     HTTRANSPARENT, HWND_BOTTOM, MA_NOACTIVATE, SMTO_NORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_DISPLAYCHANGE,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE,
+    WM_DISPLAYCHANGE, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 pub fn register_taskbar_created_msg() -> u32 {
@@ -218,12 +218,60 @@ pub fn attach_to_desktop(hwnd: HWND, rect: RECT) -> AttachResult {
     }
 }
 
+/// Creates an unparented, hidden top-level controller window for the system tray,
+/// IPC (`FindWindowW` / `WM_COPYDATA`), power/session notifications, and `TaskbarCreated` broadcasts.
+pub fn create_controller_window(
+    icon: HICON,
+    wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+) -> windows::core::Result<(HWND, Option<HPOWERNOTIFY>)> {
+    unsafe {
+        let hinstance = GetModuleHandleW(None)?;
+        let class_name = w!("RustWallControllerClass");
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance.into(),
+            hIcon: icon,
+            hIconSm: icon,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name,
+            w!("RustWall Controller"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            None,
+            hinstance,
+            None,
+        )?;
+
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        let power_notify = RegisterPowerSettingNotification(
+            windows::Win32::Foundation::HANDLE(hwnd.0),
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        )
+        .ok();
+
+        Ok((hwnd, power_notify))
+    }
+}
+
 pub fn create_wallpaper_window(
     windowed: bool,
     preview_size: Option<(i32, i32)>,
     icon: HICON,
     wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-) -> windows::core::Result<(HWND, RECT, AttachResult, Option<HPOWERNOTIFY>)> {
+) -> windows::core::Result<(HWND, RECT, AttachResult)> {
     unsafe {
         let hinstance = GetModuleHandleW(None)?;
         let class_name = w!("RustWallDesktopWindowClass");
@@ -247,7 +295,7 @@ pub fn create_wallpaper_window(
                 80,
                 pw,
                 ph,
-                windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+                WINDOW_EX_STYLE(0),
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             )
         } else {
@@ -282,7 +330,6 @@ pub fn create_wallpaper_window(
         } else {
             let res = attach_to_desktop(hwnd, mon);
             if res == AttachResult::NoDesktopShell {
-                // Keep hidden or offscreen only if no Explorer desktop exists (e.g. headless)
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_BOTTOM,
@@ -296,21 +343,13 @@ pub fn create_wallpaper_window(
             res
         };
 
-        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
-        let power_notify = RegisterPowerSettingNotification(
-            windows::Win32::Foundation::HANDLE(hwnd.0),
-            &GUID_CONSOLE_DISPLAY_STATE,
-            DEVICE_NOTIFY_WINDOW_HANDLE,
-        )
-        .ok();
-
         let render_rect = RECT {
             left: 0,
             top: 0,
             right: w,
             bottom: h,
         };
-        Ok((hwnd, render_rect, attach, power_notify))
+        Ok((hwnd, render_rect, attach))
     }
 }
 
