@@ -1,5 +1,5 @@
 #define MyAppName "RustWall"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "Sanmeet Sharma"
 #define MyAppURL "https://github.com/sanmeetsharma/rustwall"
 #define MyAppExeName "rustwall.exe"

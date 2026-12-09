@@ -2,6 +2,11 @@ use crate::downloader::{
     default_download_dir, download_wallpaper, open_in_browser_or_shell, DownloadOutcome,
 };
 use crate::library::steam_workshop_dirs;
+use crate::updater::{
+    prompt_update_outcome, spawn_installer_download, spawn_update_check, UpdateCheckOutcome,
+    UpdateProgress, CURRENT_VERSION,
+};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Once;
 use windows::core::{w, PCWSTR};
@@ -28,6 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const WM_APP_APPLY_DOWNLOAD: u32 = WM_APP + 10;
 const WM_DL_PROGRESS: u32 = WM_APP + 11;
 const WM_DL_COMPLETE: u32 = WM_APP + 12;
+const WM_DL_UPDATE_CHECK: u32 = WM_APP + 13;
+const WM_DL_UPDATE_PROG: u32 = WM_APP + 14;
+const WM_DL_UPDATE_DONE: u32 = WM_APP + 15;
 
 const IDC_URL_EDIT: i32 = 101;
 const IDC_QUALITY_COMBO: i32 = 102;
@@ -37,6 +45,7 @@ const IDC_BTN_FREE: i32 = 105;
 const IDC_BTN_FOLDER: i32 = 106;
 const IDC_PROGRESS: i32 = 107;
 const IDC_STATUS: i32 = 108;
+const IDC_BTN_UPDATE: i32 = 109;
 
 static DLG_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static OWNER_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -100,7 +109,7 @@ pub fn show_download_dialog(owner: HWND, icon: HICON) {
         });
 
         let dlg_w = 560;
-        let dlg_h = 305;
+        let dlg_h = 315;
         let scr_w = GetSystemMetrics(SM_CXSCREEN);
         let scr_h = GetSystemMetrics(SM_CYSCREEN);
         let x = ((scr_w - dlg_w) / 2).max(40);
@@ -269,9 +278,20 @@ pub fn show_download_dialog(owner: HWND, icon: HICON) {
             0,
             18,
             198,
-            508,
-            54,
+            352,
+            56,
             IDC_STATUS,
+        );
+
+        make_ctrl(
+            w!("BUTTON"),
+            w!("Check for Updates"),
+            WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
+            382,
+            204,
+            144,
+            28,
+            IDC_BTN_UPDATE,
         );
 
         if !edit.0.is_null() {
@@ -409,6 +429,17 @@ unsafe extern "system" fn dl_wnd_proc(
                     let _ = std::fs::create_dir_all(&dir);
                     open_in_browser_or_shell(&dir.to_string_lossy());
                 }
+                IDC_BTN_UPDATE => {
+                    if let Ok(btn) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, IDC_BTN_UPDATE) {
+                        let _ = EnableWindow(btn, false);
+                    }
+                    set_ctrl_text(
+                        hwnd,
+                        IDC_STATUS,
+                        &format!("Checking GitHub for updates (current: v{})...", CURRENT_VERSION),
+                    );
+                    spawn_update_check(hwnd, WM_DL_UPDATE_CHECK);
+                }
                 2 => {
                     // IDCANCEL (Esc key in IsDialogMessageW)
                     let _ = DestroyWindow(hwnd);
@@ -472,6 +503,85 @@ unsafe extern "system" fn dl_wnd_proc(
                             SendMessageW(pb, PBM_SETPOS, WPARAM(0), LPARAM(0));
                         }
                         set_ctrl_text(hwnd, IDC_STATUS, &format!("Error: {}", e));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DL_UPDATE_CHECK => {
+            if lparam.0 != 0 {
+                let outcome = *Box::from_raw(lparam.0 as *mut Result<UpdateCheckOutcome, String>);
+                match &outcome {
+                    Ok(UpdateCheckOutcome::UpToDate { latest }) => {
+                        set_ctrl_text(
+                            hwnd,
+                            IDC_STATUS,
+                            &format!("RustWall v{} is up to date (latest: v{}).", CURRENT_VERSION, latest),
+                        );
+                    }
+                    Ok(UpdateCheckOutcome::NoPublishedReleases) => {
+                        set_ctrl_text(
+                            hwnd,
+                            IDC_STATUS,
+                            &format!("RustWall v{} is up to date.", CURRENT_VERSION),
+                        );
+                    }
+                    Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                        set_ctrl_text(
+                            hwnd,
+                            IDC_STATUS,
+                            &format!("Update available: v{} (current: v{})", info.version, CURRENT_VERSION),
+                        );
+                    }
+                    Err(e) => {
+                        set_ctrl_text(hwnd, IDC_STATUS, &format!("Update check failed: {}", e));
+                    }
+                }
+                if let Some((url, name)) = prompt_update_outcome(hwnd, &outcome) {
+                    set_ctrl_text(hwnd, IDC_STATUS, &format!("Downloading {}...", name));
+                    spawn_installer_download(
+                        url,
+                        name,
+                        hwnd,
+                        WM_DL_UPDATE_PROG,
+                        WM_DL_UPDATE_DONE,
+                    );
+                    return LRESULT(0);
+                }
+            }
+            if let Ok(btn) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, IDC_BTN_UPDATE) {
+                let _ = EnableWindow(btn, true);
+            }
+            LRESULT(0)
+        }
+        WM_DL_UPDATE_PROG => {
+            if lparam.0 != 0 {
+                let p = Box::from_raw(lparam.0 as *mut UpdateProgress);
+                if let Some(pct) = p.pct {
+                    if let Ok(pb) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, IDC_PROGRESS) {
+                        SendMessageW(pb, PBM_SETPOS, WPARAM(pct as usize), LPARAM(0));
+                    }
+                }
+                set_ctrl_text(hwnd, IDC_STATUS, &p.msg);
+            }
+            LRESULT(0)
+        }
+        WM_DL_UPDATE_DONE => {
+            if let Ok(btn) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, IDC_BTN_UPDATE) {
+                let _ = EnableWindow(btn, true);
+            }
+            if lparam.0 != 0 {
+                let res = *Box::from_raw(lparam.0 as *mut Result<PathBuf, String>);
+                match res {
+                    Ok(_) => {
+                        set_ctrl_text(hwnd, IDC_STATUS, "Installer launched. Closing RustWall...");
+                        let owner = HWND(OWNER_HWND_RAW.load(Ordering::Acquire) as *mut _);
+                        if !owner.0.is_null() && IsWindow(owner).as_bool() {
+                            let _ = PostMessageW(owner, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    Err(e) => {
+                        set_ctrl_text(hwnd, IDC_STATUS, &format!("Update download error: {}", e));
                     }
                 }
             }

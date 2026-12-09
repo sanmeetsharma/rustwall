@@ -554,9 +554,43 @@ impl Drop for WinHttpHandle {
     }
 }
 
-fn winhttp_download_file<F>(url: &str, dest: &Path, mut on_chunk: F) -> Result<(), String>
+pub(crate) fn winhttp_download_file<F>(url: &str, dest: &Path, mut on_chunk: F) -> Result<(), String>
 where
     F: FnMut(u64, Option<u64>),
+{
+    let file = File::create(dest)
+        .map_err(|e| format!("Failed to create {}: {}", dest.display(), e))?;
+    let mut writer = BufWriter::new(file);
+    let mut downloaded: u64 = 0;
+
+    winhttp_get_stream(url, None, |chunk, total| {
+        writer
+            .write_all(chunk)
+            .map_err(|e| format!("Disk write error: {}", e))?;
+        downloaded += chunk.len() as u64;
+        on_chunk(downloaded, total);
+        Ok(())
+    })?;
+    writer.flush().map_err(|e| format!("Flush error: {}", e))?;
+    Ok(())
+}
+
+pub(crate) fn winhttp_get_text(url: &str, extra_headers: Option<&str>) -> Result<String, String> {
+    let mut out = Vec::new();
+    winhttp_get_stream(url, extra_headers, |chunk, _| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn winhttp_get_stream<F>(
+    url: &str,
+    extra_headers: Option<&str>,
+    mut on_bytes: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], Option<u64>) -> Result<(), String>,
 {
     let parsed = crack_url(url)?;
     let host_w: Vec<u16> = parsed.host.encode_utf16().chain(std::iter::once(0)).collect();
@@ -565,10 +599,11 @@ where
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+    let headers_w: Option<Vec<u16>> = extra_headers.map(|h| h.encode_utf16().collect());
 
     unsafe {
         let h_session = WinHttpHandle(WinHttpOpen(
-            w!("RustWall/0.1"),
+            w!("RustWall/0.3"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -614,7 +649,8 @@ where
             )),
         );
 
-        WinHttpSendRequest(h_request.0, None, None, 0, 0, 0)
+        let hdr_slice = headers_w.as_deref();
+        WinHttpSendRequest(h_request.0, hdr_slice, None, 0, 0, 0)
             .map_err(|e| format!("WinHttpSendRequest failed: {:?}", e))?;
         WinHttpReceiveResponse(h_request.0, std::ptr::null_mut())
             .map_err(|e| format!("WinHttpReceiveResponse failed: {:?}", e))?;
@@ -652,12 +688,7 @@ where
             None
         };
 
-        let file = File::create(dest)
-            .map_err(|e| format!("Failed to create {}: {}", dest.display(), e))?;
-        let mut writer = BufWriter::new(file);
         let mut buf = vec![0u8; 65536];
-        let mut downloaded: u64 = 0;
-
         loop {
             let mut read = 0u32;
             WinHttpReadData(
@@ -670,13 +701,8 @@ where
             if read == 0 {
                 break;
             }
-            writer
-                .write_all(&buf[..read as usize])
-                .map_err(|e| format!("Disk write error: {}", e))?;
-            downloaded += read as u64;
-            on_chunk(downloaded, total);
+            on_bytes(&buf[..read as usize], total)?;
         }
-        writer.flush().map_err(|e| format!("Flush error: {}", e))?;
     }
     Ok(())
 }

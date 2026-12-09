@@ -12,6 +12,7 @@ mod scene_player;
 mod shader_translate;
 mod tex;
 mod tray;
+mod updater;
 mod video_player;
 
 use config::{AppConfig, FitMode};
@@ -35,11 +36,15 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tray::{
     create_procedural_icon, is_startup_enabled, pick_wallpaper_folder, set_startup_enabled,
-    show_context_menu, TrayIcon, CMD_BROWSE_STEAM, CMD_DOWNLOAD_UI, CMD_EXIT, CMD_FIT_CONTAIN,
-    CMD_FIT_COVER, CMD_FIT_STRETCH, CMD_FPS_30, CMD_FPS_60, CMD_FPS_VSYNC, CMD_OPEN_DOWNLOADS,
-    CMD_OPEN_FOLDER, CMD_RELOAD, CMD_SHOW_STATS, CMD_TOGGLE_LOW_MEM, CMD_TOGGLE_MUTE,
-    CMD_TOGGLE_PAUSE, CMD_TOGGLE_PAUSE_BATTERY, CMD_TOGGLE_PAUSE_FULLSCREEN, CMD_TOGGLE_STARTUP,
-    CMD_WALLPAPER_BASE, CMD_WALLPAPER_MAX, WM_TRAY_CALLBACK,
+    show_context_menu, TrayIcon, CMD_BROWSE_STEAM, CMD_CHECK_UPDATE, CMD_DOWNLOAD_UI, CMD_EXIT,
+    CMD_FIT_CONTAIN, CMD_FIT_COVER, CMD_FIT_STRETCH, CMD_FPS_30, CMD_FPS_60, CMD_FPS_VSYNC,
+    CMD_OPEN_DOWNLOADS, CMD_OPEN_FOLDER, CMD_RELOAD, CMD_SHOW_STATS, CMD_TOGGLE_LOW_MEM,
+    CMD_TOGGLE_MUTE, CMD_TOGGLE_PAUSE, CMD_TOGGLE_PAUSE_BATTERY, CMD_TOGGLE_PAUSE_FULLSCREEN,
+    CMD_TOGGLE_STARTUP, CMD_WALLPAPER_BASE, CMD_WALLPAPER_MAX, WM_TRAY_CALLBACK,
+};
+use updater::{
+    check_for_updates, prompt_update_outcome, spawn_installer_download, spawn_update_check,
+    UpdateCheckOutcome, UpdateProgress, CURRENT_VERSION,
 };
 use video_player::VideoPlayer;
 use windows::core::{w, PCWSTR};
@@ -54,11 +59,15 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, IsDialogMessageW, MessageBoxW, MsgWaitForMultipleObjects,
-    PeekMessageW, PostQuitMessage, SendMessageW, TranslateMessage, HICON, MB_ICONINFORMATION,
-    MB_OK, MSG, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, WM_COMMAND, WM_COPYDATA,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP,
-    WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    PeekMessageW, PostQuitMessage, SendMessageW, TranslateMessage, HICON, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MSG, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, WM_APP,
+    WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_QUIT, WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
+
+const WM_APP_UPDATE_CHECK: u32 = WM_APP + 20;
+const WM_APP_UPDATE_PROG: u32 = WM_APP + 21;
+const WM_APP_UPDATE_DONE: u32 = WM_APP + 22;
 
 const IPC_MAGIC: usize = 0x5257_414C; // "RWAL"
 const IPC_QUIT_MAGIC: usize = 0x5257_5154; // "RWQT"
@@ -85,6 +94,7 @@ struct CliOpts {
     list: bool,
     bench_secs: Option<f32>,
     dump_frame: Option<PathBuf>,
+    check_update: bool,
     quit: bool,
     help: bool,
 }
@@ -104,6 +114,7 @@ fn parse_cli() -> CliOpts {
         list: false,
         bench_secs: None,
         dump_frame: None,
+        check_update: false,
         quit: false,
         help: false,
     };
@@ -168,6 +179,7 @@ fn parse_cli() -> CliOpts {
                 opts.dump_frame = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
+            "--check-update" => opts.check_update = true,
             "--quit" => opts.quit = true,
             "--help" | "-h" => opts.help = true,
             other if !other.starts_with('-') && opts.wallpaper.is_none() => {
@@ -525,7 +537,8 @@ unsafe extern "system" fn wnd_proc(
                         .map(|e| format!("\nLast Error: {}", e))
                         .unwrap_or_default();
                     Some(format!(
-                        "Active Wallpaper: {}\nPipeline: {}\nStatus: {}\nTarget FPS: {}\nLow-Memory Mode: {}\n\nPrivate Memory: {:.1} MB\nWorking Set: {:.1} MB{}",
+                        "RustWall v{}\nActive Wallpaper: {}\nPipeline: {}\nStatus: {}\nTarget FPS: {}\nLow-Memory Mode: {}\n\nPrivate Memory: {:.1} MB\nWorking Set: {:.1} MB{}",
+                        CURRENT_VERSION,
                         wp_info,
                         res_info,
                         status,
@@ -545,6 +558,19 @@ unsafe extern "system" fn wnd_proc(
                         MB_OK | MB_ICONINFORMATION,
                     );
                 }
+                return LRESULT(0);
+            }
+            if cmd_id == CMD_CHECK_UPDATE {
+                APP_STATE.with(|cell| {
+                    if let Ok(g) = cell.try_borrow() {
+                        if let Some(st) = g.as_ref() {
+                            if let Some(ref tray) = st.tray {
+                                tray.update_tip("RustWall: Checking for updates...");
+                            }
+                        }
+                    }
+                });
+                spawn_update_check(hwnd, WM_APP_UPDATE_CHECK);
                 return LRESULT(0);
             }
             APP_STATE.with(|cell| {
@@ -567,6 +593,78 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 });
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_CHECK => {
+            APP_STATE.with(|cell| {
+                if let Ok(g) = cell.try_borrow() {
+                    if let Some(st) = g.as_ref() {
+                        if let Some(ref tray) = st.tray {
+                            let tip = st
+                                .active_idx
+                                .and_then(|i| st.wallpapers.get(i))
+                                .map(|w| format!("RustWall: {}", w.title))
+                                .unwrap_or_else(|| "RustWall Live Wallpaper".to_string());
+                            tray.update_tip(&tip);
+                        }
+                    }
+                }
+            });
+            if lparam.0 != 0 {
+                let outcome = *Box::from_raw(lparam.0 as *mut Result<UpdateCheckOutcome, String>);
+                if let Some((url, name)) = prompt_update_outcome(hwnd, &outcome) {
+                    spawn_installer_download(
+                        url,
+                        name,
+                        hwnd,
+                        WM_APP_UPDATE_PROG,
+                        WM_APP_UPDATE_DONE,
+                    );
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_PROG => {
+            if lparam.0 != 0 {
+                let p = Box::from_raw(lparam.0 as *mut UpdateProgress);
+                APP_STATE.with(|cell| {
+                    if let Ok(g) = cell.try_borrow() {
+                        if let Some(st) = g.as_ref() {
+                            if let Some(ref tray) = st.tray {
+                                tray.update_tip(&format!("RustWall: {}", p.msg));
+                            }
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_DONE => {
+            if lparam.0 != 0 {
+                let res = *Box::from_raw(lparam.0 as *mut Result<PathBuf, String>);
+                match res {
+                    Ok(_) => {
+                        APP_STATE.with(|cell| {
+                            if let Ok(mut g) = cell.try_borrow_mut() {
+                                if let Some(ref mut st) = *g {
+                                    st.need_quit = true;
+                                }
+                            }
+                        });
+                        PostQuitMessage(0);
+                    }
+                    Err(e) => {
+                        let text = format!("Update download failed:\n{}", e);
+                        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                        MessageBoxW(
+                            hwnd,
+                            PCWSTR(wide.as_ptr()),
+                            w!("RustWall Update Error"),
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -779,7 +877,7 @@ fn main() {
         return;
     }
 
-    if opts.help || opts.list || opts.bench_secs.is_some() || opts.download.is_some() {
+    if opts.help || opts.list || opts.bench_secs.is_some() || opts.download.is_some() || opts.check_update {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
@@ -800,11 +898,39 @@ fn main() {
                 "      --windowed [WxH]     Run in a normal preview window (default 1280x720)\n",
                 "      --no-tray            Disable system tray icon\n",
                 "      --list               List discovered wallpapers and exit\n",
+                "      --check-update       Check GitHub for a newer RustWall release and exit\n",
                 "      --bench <SECS>       Run for N seconds, print memory & FPS stats, and exit\n",
                 "      --quit               Gracefully stop a running RustWall instance\n",
                 "  -h, --help               Show this help"
             )
         );
+        return;
+    }
+
+    if opts.check_update {
+        match check_for_updates() {
+            Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                println!(
+                    "Update available: v{} (current: v{}) -> {}",
+                    info.version, CURRENT_VERSION, info.html_url
+                );
+            }
+            Ok(UpdateCheckOutcome::UpToDate { latest }) => {
+                println!(
+                    "RustWall v{} is up to date (latest: v{}).",
+                    CURRENT_VERSION, latest
+                );
+            }
+            Ok(UpdateCheckOutcome::NoPublishedReleases) => {
+                println!(
+                    "RustWall v{} is up to date (no newer GitHub Releases yet).",
+                    CURRENT_VERSION
+                );
+            }
+            Err(e) => {
+                eprintln!("Update check failed: {}", e);
+            }
+        }
         return;
     }
 

@@ -49,6 +49,7 @@ pub const CMD_TOGGLE_PAUSE_FULLSCREEN: u16 = 2031;
 pub const CMD_TOGGLE_PAUSE_BATTERY: u16 = 2032;
 pub const CMD_TOGGLE_STARTUP: u16 = 2033;
 pub const CMD_SHOW_STATS: u16 = 2040;
+pub const CMD_CHECK_UPDATE: u16 = 2041;
 pub const CMD_EXIT: u16 = 2099;
 
 const TRAY_UID: u32 = 1;
@@ -392,6 +393,7 @@ pub fn show_context_menu(
         );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        append_str(menu, MF_STRING, CMD_CHECK_UPDATE as usize, "Check for Updates...");
         append_str(menu, MF_STRING, CMD_SHOW_STATS as usize, "Status & Memory...");
         append_str(menu, MF_STRING, CMD_EXIT as usize, "Exit");
 

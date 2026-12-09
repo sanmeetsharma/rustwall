@@ -8,6 +8,8 @@ RustWall runs silently behind your desktop icons with a minimal native Win32 sys
 
 ## Features
 
+- **Built-in App Updater** *(Tray: `Check for Updates...`, Downloader button, or `--check-update`)*
+  - Checks [GitHub Releases](https://github.com/sanmeetsharma/rustwall/releases) over `WinHTTP` using semantic version comparison, verifies the downloaded `RustWall-Setup-*.exe` installer, and launches the upgrade automatically while closing the running background instance cleanly.
 - **Built-in Wallpaper Downloader** *(Tray: `Download Wallpaper...` or `--download`)*
   - **YouTube & Web Videos**: Paste any YouTube or web video link; RustWall uses `yt-dlp` (automatically downloading the official `yt-dlp.exe` helper on first use or reusing a local copy) to fetch up to `1080p`, `1440p`, or `2160p (4K)` H.264/MP4, generates `project.json`, and applies it immediately.
   - **Direct Video URLs**: Streams `.mp4`, `.mkv`, `.webm`, `.mov`, `.m4v`, `.avi`, and `.wmv` links directly to disk via Windows built-in `WinHTTP` with live progress.
@@ -41,7 +43,7 @@ Measured on Windows 11 (`NVIDIA GeForce RTX 4070 Laptop GPU`, `rustwall.exe --wi
 ## Installation
 
 ### Option 1: Windows Installer (Recommended)
-Download and run **`RustWall-Setup-0.2.0.exe`** from the [GitHub Releases](https://github.com/sanmeetsharma/rustwall/releases) page (or build locally into `dist/` via `installer/rustwall.iss`):
+Download and run **`RustWall-Setup-0.3.0.exe`** from the [GitHub Releases](https://github.com/sanmeetsharma/rustwall/releases) page (or build locally into `dist/` via `installer/rustwall.iss`):
 - Installs per-user into `%LOCALAPPDATA%\Programs\RustWall` (no admin prompt required).
 - Creates a Start Menu shortcut (and optional Desktop shortcut).
 - Optional **Start automatically with Windows** checkbox.
@@ -88,6 +90,7 @@ Options:
       --windowed [WxH]     Run in a preview window (default 1280x720)
       --no-tray            Disable system tray icon
       --list               List discovered wallpapers and exit
+      --check-update       Check GitHub for a newer RustWall release and exit
       --bench <SECS>       Run for N seconds, print memory & FPS stats, and exit
       --quit               Gracefully stop a running RustWall instance
   -h, --help               Show this help
