@@ -1,6 +1,11 @@
+use crate::downloader::default_download_dir;
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
+use windows::core::w;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WallpaperKind {
@@ -180,12 +185,119 @@ pub fn load_wallpaper_from_dir(dir: &Path) -> Option<WallpaperEntry> {
     None
 }
 
+pub fn steam_workshop_dirs() -> Vec<PathBuf> {
+    let mut steam_roots = Vec::<PathBuf>::new();
+
+    unsafe {
+        let mut key = Default::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Valve\Steam"),
+            0,
+            KEY_READ,
+            &mut key,
+        )
+        .is_ok()
+        {
+            let mut buf = vec![0u16; 512];
+            let mut byte_len = (buf.len() * 2) as u32;
+            let mut ty = REG_VALUE_TYPE::default();
+            if RegQueryValueExW(
+                key,
+                w!("SteamPath"),
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut byte_len),
+            )
+            .is_ok()
+            {
+                let u16_len = (byte_len as usize / 2).min(buf.len());
+                let raw = String::from_utf16_lossy(&buf[..u16_len]);
+                let cleaned = raw.trim_end_matches('\0').trim();
+                if !cleaned.is_empty() {
+                    steam_roots.push(PathBuf::from(cleaned.replace('/', "\\")));
+                }
+            }
+            let _ = RegCloseKey(key);
+        }
+    }
+
+    for fallback in [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"] {
+        let p = PathBuf::from(fallback);
+        if p.is_dir() && !steam_roots.iter().any(|r| r == &p) {
+            steam_roots.push(p);
+        }
+    }
+
+    let mut lib_roots = steam_roots.clone();
+    for root in &steam_roots {
+        let vdf = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(text) = fs::read_to_string(&vdf) {
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("\"path\"") {
+                    let val = rest.trim().trim_matches('"').replace("\\\\", "\\");
+                    if !val.is_empty() {
+                        let p = PathBuf::from(val);
+                        if !lib_roots.iter().any(|r| r == &p) {
+                            lib_roots.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut workshop_dirs = Vec::new();
+    for lib in lib_roots {
+        let wdir = lib
+            .join("steamapps")
+            .join("workshop")
+            .join("content")
+            .join("431960");
+        if wdir.is_dir() {
+            workshop_dirs.push(wdir);
+        }
+    }
+    workshop_dirs
+}
+
+pub fn auto_discovered_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![default_download_dir()];
+
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        let web_local = local.join("W.E.B").join("wallpapers");
+        if web_local.is_dir() {
+            dirs.push(web_local);
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        let web_desk = profile.join("Desktop").join("WEB").join("wallpapers");
+        if web_desk.is_dir() {
+            dirs.push(web_desk);
+        }
+    }
+    dirs.extend(steam_workshop_dirs());
+    dirs
+}
+
 pub fn scan_library(dirs: &[String]) -> Vec<WallpaperEntry> {
     let mut results = Vec::new();
     let mut seen_roots = Vec::<PathBuf>::new();
 
-    for dir_str in dirs {
-        let root = PathBuf::from(dir_str);
+    let mut all_dirs: Vec<PathBuf> = dirs.iter().map(PathBuf::from).collect();
+    for auto in auto_discovered_dirs() {
+        let norm = auto.to_string_lossy().to_ascii_lowercase();
+        if !all_dirs
+            .iter()
+            .any(|d| d.to_string_lossy().to_ascii_lowercase() == norm)
+        {
+            all_dirs.push(auto);
+        }
+    }
+
+    for root in all_dirs {
         if !root.exists() {
             continue;
         }

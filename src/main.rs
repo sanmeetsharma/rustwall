@@ -2,6 +2,8 @@
 
 mod config;
 mod desktop;
+mod download_ui;
+mod downloader;
 mod gfx;
 mod library;
 mod pkg;
@@ -18,20 +20,26 @@ use desktop::{
     enable_dpi_awareness, primary_monitor_rect, register_taskbar_created_msg,
     GUID_CONSOLE_DISPLAY_STATE,
 };
+use download_ui::{active_dialog_hwnd, show_download_dialog, WM_APP_APPLY_DOWNLOAD};
+use downloader::{
+    default_download_dir, download_wallpaper, open_in_browser_or_shell, DownloadOutcome,
+};
 use gfx::GfxDevice;
-use library::{load_wallpaper_from_path, scan_library, WallpaperEntry, WallpaperKind};
+use library::{
+    load_wallpaper_from_path, scan_library, steam_workshop_dirs, WallpaperEntry, WallpaperKind,
+};
 use scene_player::ScenePlayer;
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tray::{
     create_procedural_icon, is_startup_enabled, pick_wallpaper_folder, set_startup_enabled,
-    show_context_menu, TrayIcon, CMD_EXIT, CMD_FIT_CONTAIN, CMD_FIT_COVER, CMD_FIT_STRETCH,
-    CMD_FPS_30, CMD_FPS_60, CMD_FPS_VSYNC, CMD_OPEN_FOLDER, CMD_RELOAD, CMD_SHOW_STATS,
-    CMD_TOGGLE_LOW_MEM, CMD_TOGGLE_MUTE, CMD_TOGGLE_PAUSE, CMD_TOGGLE_PAUSE_BATTERY,
-    CMD_TOGGLE_PAUSE_FULLSCREEN, CMD_TOGGLE_STARTUP, CMD_WALLPAPER_BASE, CMD_WALLPAPER_MAX,
-    WM_TRAY_CALLBACK,
+    show_context_menu, TrayIcon, CMD_BROWSE_STEAM, CMD_DOWNLOAD_UI, CMD_EXIT, CMD_FIT_CONTAIN,
+    CMD_FIT_COVER, CMD_FIT_STRETCH, CMD_FPS_30, CMD_FPS_60, CMD_FPS_VSYNC, CMD_OPEN_DOWNLOADS,
+    CMD_OPEN_FOLDER, CMD_RELOAD, CMD_SHOW_STATS, CMD_TOGGLE_LOW_MEM, CMD_TOGGLE_MUTE,
+    CMD_TOGGLE_PAUSE, CMD_TOGGLE_PAUSE_BATTERY, CMD_TOGGLE_PAUSE_FULLSCREEN, CMD_TOGGLE_STARTUP,
+    CMD_WALLPAPER_BASE, CMD_WALLPAPER_MAX, WM_TRAY_CALLBACK,
 };
 use video_player::VideoPlayer;
 use windows::core::{w, PCWSTR};
@@ -45,10 +53,10 @@ use windows::Win32::System::Threading::{
     TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, FindWindowW, MessageBoxW, MsgWaitForMultipleObjects, PeekMessageW,
-    PostQuitMessage, SendMessageW, TranslateMessage, MB_ICONINFORMATION, MB_OK, MSG,
-    PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, WM_COMMAND, WM_COPYDATA, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP,
+    DispatchMessageW, FindWindowW, IsDialogMessageW, MessageBoxW, MsgWaitForMultipleObjects,
+    PeekMessageW, PostQuitMessage, SendMessageW, TranslateMessage, HICON, MB_ICONINFORMATION,
+    MB_OK, MSG, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT, WM_COMMAND, WM_COPYDATA,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP,
     WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
@@ -56,6 +64,7 @@ const IPC_MAGIC: usize = 0x5257_414C; // "RWAL"
 const IPC_QUIT_MAGIC: usize = 0x5257_5154; // "RWQT"
 static WINDOWED_MODE: AtomicBool = AtomicBool::new(false);
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static APP_ICON_RAW: AtomicIsize = AtomicIsize::new(0);
 
 enum ActivePlayer {
     None,
@@ -65,6 +74,8 @@ enum ActivePlayer {
 
 struct CliOpts {
     wallpaper: Option<String>,
+    download: Option<String>,
+    max_res: u32,
     dir: Option<String>,
     fps: Option<u32>,
     fit: Option<FitMode>,
@@ -82,6 +93,8 @@ fn parse_cli() -> CliOpts {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut opts = CliOpts {
         wallpaper: None,
+        download: None,
+        max_res: 1440,
         dir: None,
         fps: None,
         fit: None,
@@ -100,6 +113,16 @@ fn parse_cli() -> CliOpts {
         match args[i].as_str() {
             "--wallpaper" | "-w" if i + 1 < args.len() => {
                 opts.wallpaper = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--download" if i + 1 < args.len() => {
+                opts.download = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--max-res" if i + 1 < args.len() => {
+                if let Ok(r) = args[i + 1].parse::<u32>() {
+                    opts.max_res = r.clamp(480, 4320);
+                }
                 i += 1;
             }
             "--dir" | "-d" if i + 1 < args.len() => {
@@ -421,6 +444,21 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_COMMAND => {
             let cmd_id = (wparam.0 & 0xFFFF) as u16;
+            if cmd_id == CMD_DOWNLOAD_UI {
+                let ico = HICON(APP_ICON_RAW.load(Ordering::Acquire) as *mut _);
+                show_download_dialog(hwnd, ico);
+                return LRESULT(0);
+            }
+            if cmd_id == CMD_BROWSE_STEAM {
+                open_in_browser_or_shell("https://steamcommunity.com/workshop/browse/?appid=431960");
+                return LRESULT(0);
+            }
+            if cmd_id == CMD_OPEN_DOWNLOADS {
+                let dir = default_download_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                open_in_browser_or_shell(&dir.to_string_lossy());
+                return LRESULT(0);
+            }
             if cmd_id == CMD_OPEN_FOLDER {
                 if let Some(folder) = pick_wallpaper_folder(hwnd) {
                     APP_STATE.with(|cell| {
@@ -516,6 +554,20 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             });
+            LRESULT(0)
+        }
+        WM_APP_APPLY_DOWNLOAD => {
+            if lparam.0 != 0 {
+                let path = *Box::from_raw(lparam.0 as *mut PathBuf);
+                let path_s = path.to_string_lossy().into_owned();
+                APP_STATE.with(|cell| {
+                    if let Ok(mut g) = cell.try_borrow_mut() {
+                        if let Some(ref mut st) = *g {
+                            st.switch_to_path(&path_s);
+                        }
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_COPYDATA => {
@@ -720,14 +772,14 @@ fn try_forward_to_running_instance(wallpaper_arg: Option<&str>) -> bool {
 }
 
 fn main() {
-    let opts = parse_cli();
+    let mut opts = parse_cli();
 
     if opts.quit {
         send_quit_to_running_instance();
         return;
     }
 
-    if opts.help || opts.list || opts.bench_secs.is_some() {
+    if opts.help || opts.list || opts.bench_secs.is_some() || opts.download.is_some() {
         unsafe {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
@@ -735,21 +787,49 @@ fn main() {
 
     if opts.help {
         println!(
-            "RustWall - Ultra-low-memory Live Wallpaper Engine\n\
-             Usage: rustwall [OPTIONS] [WALLPAPER_PATH]\n\n\
-             Options:\n  \
-               -w, --wallpaper <PATH>   Wallpaper folder, project.json, scene.pkg, or video file\n  \
-               -d, --dir <DIR>          Add library directory to scan\n  \
-                   --fps <N>            Target FPS (30, 60, or 0 for Monitor VSync)\n  \
-                   --fit <MODE>         cover | contain | stretch\n  \
-                   --windowed [WxH]     Run in a normal preview window (default 1280x720)\n  \
-                   --no-tray            Disable system tray icon\n  \
-                   --list               List discovered wallpapers and exit\n  \
-                   --bench <SECS>       Run for N seconds, print memory & FPS stats, and exit\n  \
-                   --quit               Gracefully stop a running RustWall instance\n  \
-               -h, --help               Show this help"
+            concat!(
+                "RustWall - Ultra-low-memory Live Wallpaper Engine\n",
+                "Usage: rustwall [OPTIONS] [WALLPAPER_PATH]\n\n",
+                "Options:\n",
+                "  -w, --wallpaper <PATH>   Wallpaper folder, project.json, scene.pkg, or video file\n",
+                "      --download <URL|ID>  Download from YouTube/web URL, direct video URL, or Steam ID\n",
+                "      --max-res <HEIGHT>   Max height for video downloads (1080, 1440, 2160; default 1440)\n",
+                "  -d, --dir <DIR>          Add library directory to scan\n",
+                "      --fps <N>            Target FPS (30, 60, or 0 for Monitor VSync)\n",
+                "      --fit <MODE>         cover | contain | stretch\n",
+                "      --windowed [WxH]     Run in a normal preview window (default 1280x720)\n",
+                "      --no-tray            Disable system tray icon\n",
+                "      --list               List discovered wallpapers and exit\n",
+                "      --bench <SECS>       Run for N seconds, print memory & FPS stats, and exit\n",
+                "      --quit               Gracefully stop a running RustWall instance\n",
+                "  -h, --help               Show this help"
+            )
         );
         return;
+    }
+
+    if let Some(ref dl_target) = opts.download {
+        let steam_dirs = steam_workshop_dirs();
+        match download_wallpaper(dl_target, opts.max_res, &steam_dirs, |_pct, msg| {
+            println!("{}", msg);
+        }) {
+            Ok(DownloadOutcome::Ready(path)) => {
+                println!("Downloaded wallpaper: {}", path.display());
+                opts.wallpaper = Some(path.to_string_lossy().into_owned());
+                if try_forward_to_running_instance(opts.wallpaper.as_deref()) {
+                    println!("Applied to running RustWall instance.");
+                    return;
+                }
+            }
+            Ok(DownloadOutcome::SteamActionOpened { message }) => {
+                println!("{}", message);
+                return;
+            }
+            Err(e) => {
+                eprintln!("Download failed: {}", e);
+                return;
+            }
+        }
     }
 
     let mut cfg = AppConfig::load();
@@ -790,6 +870,7 @@ fn main() {
     }
 
     let icon = create_procedural_icon();
+    APP_ICON_RAW.store(icon.0 as isize, Ordering::Release);
     let (hwnd, rect, attach_res, _power_notify) =
         match create_wallpaper_window(opts.windowed, opts.window_size, icon, wnd_proc) {
             Ok(v) => v,
@@ -874,6 +955,10 @@ fn main() {
             while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
                     break 'main_loop;
+                }
+                let dlg = active_dialog_hwnd();
+                if !dlg.0.is_null() && IsDialogMessageW(dlg, &msg).as_bool() {
+                    continue;
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);

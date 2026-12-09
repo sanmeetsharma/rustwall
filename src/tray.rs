@@ -33,6 +33,9 @@ pub const CMD_WALLPAPER_BASE: u16 = 1000;
 pub const CMD_WALLPAPER_MAX: u16 = 1999;
 pub const CMD_OPEN_FOLDER: u16 = 2001;
 pub const CMD_RELOAD: u16 = 2002;
+pub const CMD_DOWNLOAD_UI: u16 = 2005;
+pub const CMD_BROWSE_STEAM: u16 = 2006;
+pub const CMD_OPEN_DOWNLOADS: u16 = 2007;
 pub const CMD_TOGGLE_PAUSE: u16 = 2003;
 pub const CMD_TOGGLE_MUTE: u16 = 2004;
 pub const CMD_FPS_30: u16 = 2010;
@@ -303,6 +306,9 @@ pub fn show_context_menu(
             append_str(menu, MF_POPUP, wp_sub.0 as usize, "Wallpapers");
         }
 
+        append_str(menu, MF_STRING, CMD_DOWNLOAD_UI as usize, "Download Wallpaper...");
+        append_str(menu, MF_STRING, CMD_BROWSE_STEAM as usize, "Browse Steam Workshop...");
+        append_str(menu, MF_STRING, CMD_OPEN_DOWNLOADS as usize, "Open Downloads Folder");
         append_str(menu, MF_STRING, CMD_OPEN_FOLDER as usize, "Open Wallpaper Folder...");
         append_str(menu, MF_STRING, CMD_RELOAD as usize, "Reload Wallpapers");
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
